@@ -1,6 +1,9 @@
 # Changelog
 
-## 1.0.7 - 2026-10-16 - untested
+## 1.1.0 - 2026-12-03 - untested
+
+### Added
+- **Works with Binaural 3D Surround Sound for Headphones - HRTF** (Nexus SSE 26916; Nexus report, 2026-12-02: the HRTF mod replaces the XAudio DLL and this mod could not find what it needs). That mod ships its own x3daudio1_7.dll, which hands the game a stand-in (proxy) audio engine and stand-in voices instead of XAudio2's own, so at load this mod logged that the engine was not inside XAudio2_7.dll and stayed off. It now recognises that one wrapper - a non-system x3daudio1_7.dll that exports X3DAudioCalculate and holds the whole engine interface - keeps it loaded, says so in one log line naming its path, and hooks its engine the same way. Any other unknown module is still refused, as before. Without the HRTF mod nothing changes. The output stays 2-channel binaural under HRTF, as that mod designs it.
 
 ### Fixed
 - **A crash to desktop after a switch that had to drop sounds** (Nexus, 2026-10-26: *"Turning on the Bluetooth
@@ -30,6 +33,8 @@
   rumble is left exactly as the game has it (and the log says so).
 
 ### Changed
+- The DevBench state (aaos.control, every op) has an hrtfWrapper block (active, path, live voices, stale sends dropped) and an enginePerformance block: the playing engine's active and total source voices and active submix voices from GetPerformanceData.
+- Under the HRTF wrapper only: the stand-in voices hold no XAudio2 internals to check, so the switch keeps its own list of live voices (added when a voice is made, removed in the wrapper's DestroyVoice) to tell which of the game's voices are already gone, and a send to a stand-in voice that is no longer live is dropped, as an empty send already was (the wrapper would throw on it).
 - The DevBench state (`aaos.control`, every op) has a `rumble` block: whether the fix is active, the two mixers' slots,
   whether each level pointer points at a live mixer, the current levels, and how many times the mixers were handed back
   and made again. The log has one line per switch saying where the mixers were made again and whether both are live.

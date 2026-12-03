@@ -1,4 +1,4 @@
-﻿Auto Audio Output Switch 1.0.7
+﻿Auto Audio Output Switch 1.1.0
 
 SKSE plugin. Skyrim picks its audio output once, at startup, and goes silent if that device is unplugged. With this
 plugin the game moves its sound to another connected device when the one it plays on is unplugged, when you connect a
@@ -21,6 +21,7 @@ Media keys: [Keyboard] bMediaKeys (on), bDisableWindowsKey (on), bDisableDeadKey
 next game start. If Media Keys Fix SKSE (MediaKeysFix.dll) is installed, this mod leaves the keyboard to it.
 
 Better AltTab is compatible: switching works with it installed, and its background mute keeps working after a switch.
+Binaural 3D Surround Sound for Headphones - HRTF is compatible: switching works with its x3daudio1_7.dll installed.
 
 Log: Documents\My Games\Skyrim Special Edition\SKSE\AutoAudioOutputSwitch.log
 Source: https://github.com/ApocryphaRealm/ApocryphaAutoAudioOutputSwitch
@@ -39,7 +40,11 @@ LICENCE
 GPL-3.0-or-later: LICENSE and NOTICE.md. Components under other licences, with their notices:
 THIRD_PARTY_NOTICES.md.
 
-WHAT CHANGED IN 1.0.7
+WHAT CHANGED IN 1.1.0
+  - Works with Binaural 3D Surround Sound for Headphones - HRTF. That mod's x3daudio1_7.dll gives the game a
+    stand-in audio engine, and this mod used to stay off when it saw one. It now recognises that one file, says so
+    in its log, and switches devices with it installed. Any other unknown audio engine is still left alone. Without
+    the HRTF mod nothing changes.
   - Controller vibration keeps working after a switch. Skyrim makes much of its rumble from sound, through two
     "rumble mixers" it creates once at startup; the game's own audio rebuild destroyed them and never made them
     again, so sound-driven rumble stopped at the first switch. They are now handed back and made again with the
@@ -49,8 +54,8 @@ WHAT CHANGED IN 1.0.7
     breaking it.
 ------------
 
-Version 1.0.7
-Fixed controller vibration stopping after an audio switch: the game's two sound-rumble mixers, which its audio rebuild destroyed, are now made again at every switch. Fixed a crash to desktop after a switch that had to drop sounds (often a Bluetooth headset connecting while the game starts).
+Version 1.1.0
+Added compatibility with Binaural 3D Surround Sound for Headphones - HRTF: switching now works with its x3daudio1_7.dll installed. Fixed controller vibration stopping after an audio switch. Fixed a crash to desktop after a switch that had to drop sounds (often a Bluetooth headset connecting while the game starts).
 
 Version 1.0.6
 Fixed the Log level help on the settings page naming the old log file; it now names AutoAudioOutputSwitch.log in all eleven languages.

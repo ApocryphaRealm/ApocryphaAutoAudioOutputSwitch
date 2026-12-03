@@ -32,6 +32,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace audioswitch
@@ -374,8 +375,61 @@ namespace audioswitch
 			return removed;
 		}
 
-		// A voice whose private implementation has no vtable was already freed; the game's shutdown would crash on it.
-		bool VoiceIsFreed(void* a_voice)
+		// ---- the HRTF wrapper (1.1.0) ----
+		// Binaural 3D Surround Sound for Headphones - HRTF (Nexus SSE 26916; x3daudio1_7_hrtf, GPLv3) ships a proxy
+		// x3daudio1_7.dll that patches CoCreateInstance: the IXAudio2 the game gets is its XAudio2Proxy and every voice is one
+		// of its three proxy voice classes, each owning a real XAudio2 voice plus hidden "tail" submixes carrying the HRTF
+		// effect. Before 1.1.0 the probe engine's vtable was not inside XAudio2_7.dll and nothing was hooked (Nexus report,
+		// 2026-12-02; plan aaos-hrtf-compat-20261203). Install accepts that one module (FindAcceptedWrapper) and hooks the
+		// proxy's vtable instead; everything below changes behaviour only while g_wrapperMode is set.
+		// * A proxy voice keeps a std::function at +0x10, not XAudio2's private implementation, so VoiceIsFreed cannot read
+		//   it. Instead every proxy voice made through the hooks is kept in g_liveVoices and taken out by the DestroyVoice
+		//   hook on its class (slot 18), before the proxy frees it.
+		// * The proxy resolves each send's target in its own voice map with map::at, which throws on a voice it no longer
+		//   knows; a send to a proxy voice that is no longer live is dropped like an empty one.
+		std::atomic<bool> g_wrapperMode{ false };
+		HMODULE g_wrapperModule{ nullptr };
+		std::string g_wrapperPath;
+		std::mutex g_liveVoiceLock;  // leaf: nothing is called while it is held
+		std::unordered_set<const void*> g_liveVoices;
+		std::atomic<std::uint32_t> g_liveVoicesAdded{ 0 };
+		std::atomic<std::uint32_t> g_liveVoicesDestroyed{ 0 };
+
+		bool WrapperMode() { return g_wrapperMode.load(std::memory_order_relaxed); }
+
+		void AddLiveVoice(const void* a_voice)
+		{
+			{
+				std::scoped_lock l(g_liveVoiceLock);
+				g_liveVoices.insert(a_voice);
+			}
+			g_liveVoicesAdded.fetch_add(1, std::memory_order_relaxed);
+		}
+
+		void RemoveLiveVoice(const void* a_voice)
+		{
+			std::size_t erased = 0;
+			{
+				std::scoped_lock l(g_liveVoiceLock);
+				erased = g_liveVoices.erase(a_voice);
+			}
+			if (erased) { g_liveVoicesDestroyed.fetch_add(1, std::memory_order_relaxed); }
+		}
+
+		bool IsLiveVoice(const void* a_voice)
+		{
+			std::scoped_lock l(g_liveVoiceLock);
+			return g_liveVoices.contains(a_voice);
+		}
+
+		std::size_t LiveVoiceCount()
+		{
+			std::scoped_lock l(g_liveVoiceLock);
+			return g_liveVoices.size();
+		}
+
+		// XAudio2 2.7: a voice whose private implementation has no vtable was already freed. POD only (SEH).
+		bool VoiceImplFreed(void* a_voice)
 		{
 			__try
 			{
@@ -383,6 +437,13 @@ namespace audioswitch
 				return !impl || *reinterpret_cast<void**>(impl) == nullptr;
 			}
 			__except (EXCEPTION_EXECUTE_HANDLER) { return true; }
+		}
+
+		// A voice already freed would crash the game's shutdown. Under the HRTF wrapper a voice is freed when it is not live.
+		bool VoiceIsFreed(void* a_voice)
+		{
+			if (WrapperMode()) { return !IsLiveVoice(a_voice); }
+			return VoiceImplFreed(a_voice);
 		}
 
 		// After the game's own audio shutdown: the output-mixer table (list A: {effect object, submix voice} slots the game's
@@ -502,11 +563,15 @@ namespace audioswitch
 		// is gone after a rebuild; the send is dropped and the sound keeps its other outputs.
 		std::atomic<std::uint32_t> g_droppedSends{ 0 };
 		std::atomic<bool> g_dropLogged{ false };
+		std::atomic<std::uint32_t> g_staleSends{ 0 };   // HRTF wrapper: sends to a proxy voice that is no longer live
+		std::atomic<bool> g_staleLogged{ false };
 		using SetOutputVoicesFn = HRESULT(STDMETHODCALLTYPE*)(IXAudio2Voice*, const VoiceSends*);
 		struct VoiceVtableHook
 		{
 			void** vtable{ nullptr };
 			SetOutputVoicesFn original{ nullptr };
+			DestroyVoiceFn destroyOriginal{ nullptr };  // HRTF wrapper only: the proxy class's DestroyVoice (slot 18)
+			bool destroyHooked{ false };
 		};
 		VoiceVtableHook g_voiceVtables[6]{};
 		std::mutex g_voiceVtableLock;
@@ -1090,19 +1155,29 @@ namespace audioswitch
 		// ---- send filtering ----
 		constexpr UINT32 kMaxSends = 64;
 
-		// Returns the list to hand to XAudio2: the caller's own, or a_tmp holding it without its empty outputs.
-		const VoiceSends* FilterSends(const VoiceSends* a_sends, VoiceSends* a_tmp, SendDescriptor* a_buf, UINT32* a_dropped)
+		// Returns the list to hand to XAudio2: the caller's own, or a_tmp holding it without its empty outputs (and, under
+		// the HRTF wrapper, without outputs to a proxy voice that is no longer live; those are also counted in a_stale).
+		const VoiceSends* FilterSends(const VoiceSends* a_sends, VoiceSends* a_tmp, SendDescriptor* a_buf, UINT32* a_dropped, UINT32* a_stale)
 		{
 			*a_dropped = 0;
+			*a_stale = 0;
 			if (!a_sends) { return a_sends; }
 			__try
 			{
 				const UINT32 count = a_sends->SendCount;
 				if (count == 0 || count > kMaxSends || !a_sends->pSends) { return a_sends; }
+				const bool wrapper = WrapperMode();
 				UINT32 kept = 0;
 				for (UINT32 i = 0; i < count; ++i)
 				{
-					if (a_sends->pSends[i].pOutputVoice) { a_buf[kept++] = a_sends->pSends[i]; }
+					IXAudio2Voice* const out = a_sends->pSends[i].pOutputVoice;
+					if (!out) { continue; }
+					if (wrapper && !IsLiveVoice(out))
+					{
+						++*a_stale;
+						continue;
+					}
+					a_buf[kept++] = a_sends->pSends[i];
 				}
 				if (kept == count) { return a_sends; }
 				*a_dropped = count - kept;
@@ -1113,13 +1188,22 @@ namespace audioswitch
 			__except (EXCEPTION_EXECUTE_HANDLER) { return a_sends; }
 		}
 
-		void NoteDropped(UINT32 a_dropped, const char* a_where)
+		void NoteDropped(UINT32 a_dropped, UINT32 a_stale, const char* a_where)
 		{
-			if (!a_dropped) { return; }
-			const auto total = g_droppedSends.fetch_add(a_dropped) + a_dropped;
+			if (a_stale)
+			{
+				const auto total = g_staleSends.fetch_add(a_stale) + a_stale;
+				if (!g_staleLogged.exchange(true))
+				{
+					logger::warn("{}: dropped {} send(s) to a voice the HRTF wrapper has already destroyed (its voice map would throw on it); {} dropped so far", a_where, a_stale, total);
+				}
+			}
+			const UINT32 empty = a_dropped - a_stale;
+			if (!empty) { return; }
+			const auto total = g_droppedSends.fetch_add(empty) + empty;
 			if (!g_dropLogged.exchange(true))
 			{
-				logger::warn("{}: dropped {} send(s) with no output voice (an effect mixer the game routes through is gone after the rebuild); {} dropped so far", a_where, a_dropped, total);
+				logger::warn("{}: dropped {} send(s) with no output voice (an effect mixer the game routes through is gone after the rebuild); {} dropped so far", a_where, empty, total);
 			}
 		}
 
@@ -1130,6 +1214,13 @@ namespace audioswitch
 			return nullptr;
 		}
 
+		DestroyVoiceFn OriginalDestroyVoice(IXAudio2Voice* a_voice)
+		{
+			void** vtable = *reinterpret_cast<void***>(a_voice);
+			for (const auto& h : g_voiceVtables) { if (h.vtable == vtable) { return h.destroyOriginal; } }
+			return nullptr;
+		}
+
 		HRESULT STDMETHODCALLTYPE HookSetOutputVoices(IXAudio2Voice* a_this, const VoiceSends* a_sends)
 		{
 			const SetOutputVoicesFn original = OriginalSetOutputVoices(a_this);
@@ -1137,37 +1228,88 @@ namespace audioswitch
 			VoiceSends tmp{};
 			SendDescriptor buf[kMaxSends];
 			UINT32 dropped = 0;
-			const VoiceSends* pass = FilterSends(a_sends, &tmp, buf, &dropped);
-			NoteDropped(dropped, "IXAudio2Voice::SetOutputVoices");
+			UINT32 stale = 0;
+			const VoiceSends* pass = FilterSends(a_sends, &tmp, buf, &dropped, &stale);
+			NoteDropped(dropped, stale, "IXAudio2Voice::SetOutputVoices");
 			return original(a_this, pass);
 		}
 
-		// Each voice class (source, submix, mastering, ...) has its own vtable in XAudio2_7.dll; its SetOutputVoices slot is
-		// patched the first time a voice of that class is created.
-		void HookVoiceVtable(IXAudio2Voice* a_voice)
+		// HRTF wrapper only: the proxy voice leaves the live set BEFORE the proxy frees it, so its address cannot be handed
+		// to a new voice while it is still listed.
+		void STDMETHODCALLTYPE HookDestroyVoice(IXAudio2Voice* a_this)
 		{
-			if (!a_voice) { return; }
+			const DestroyVoiceFn original = OriginalDestroyVoice(a_this);
+			RemoveLiveVoice(a_this);
+			if (original) { original(a_this); }  // always found: an entry is filled before its slot is patched
+		}
+
+		// The vtable is the HRTF wrapper's own (one of its three proxy voice classes).
+		bool InWrapperModule(const void* a_address)
+		{
+			MEMORY_BASIC_INFORMATION info{};
+			return g_wrapperModule && VirtualQuery(a_address, &info, sizeof(info)) && info.AllocationBase == static_cast<void*>(g_wrapperModule);
+		}
+
+		bool PatchVoiceSlot(void** a_vtable, std::size_t a_slot, void* a_hook, const char* a_name)
+		{
+			void** entry = a_vtable + a_slot;
+			DWORD old = 0;
+			if (!VirtualProtect(entry, sizeof(void*), PAGE_READWRITE, &old))
+			{
+				logger::warn("could not unprotect IXAudio2Voice::{} on vtable {} (error {})", a_name, Ptr(a_vtable), GetLastError());
+				return false;
+			}
+			*entry = a_hook;
+			VirtualProtect(entry, sizeof(void*), old, &old);
+			return true;
+		}
+
+		// Each voice class (source, submix, mastering, ...) has its own vtable in XAudio2_7.dll; its SetOutputVoices slot is
+		// patched the first time a voice of that class is created. Under the HRTF wrapper the classes are its three proxy
+		// voice classes, and their DestroyVoice slot is patched as well. Returns true when the voice's class has the
+		// DestroyVoice hook (so the voice can be kept in the live set).
+		bool HookVoiceVtable(IXAudio2Voice* a_voice)
+		{
+			if (!a_voice) { return false; }
 			void** vtable = *reinterpret_cast<void***>(a_voice);
 			std::scoped_lock l(g_voiceVtableLock);
-			for (const auto& h : g_voiceVtables) { if (h.vtable == vtable) { return; } }
+			for (const auto& h : g_voiceVtables) { if (h.vtable == vtable) { return h.destroyHooked; } }
 			for (auto& h : g_voiceVtables)
 			{
 				if (h.vtable) { continue; }
-				void** entry = vtable + 1;
-				DWORD old = 0;
-				if (!VirtualProtect(entry, sizeof(void*), PAGE_READWRITE, &old))
-				{
-					logger::warn("could not unprotect IXAudio2Voice::SetOutputVoices on vtable {} (error {})", Ptr(vtable), GetLastError());
-					return;
-				}
-				h.original = reinterpret_cast<SetOutputVoicesFn>(*entry);
+				const bool proxyClass = WrapperMode() && InWrapperModule(vtable);
+				h.original = reinterpret_cast<SetOutputVoicesFn>(vtable[1]);
+				if (proxyClass) { h.destroyOriginal = reinterpret_cast<DestroyVoiceFn>(vtable[slot::kDestroyVoice]); }
 				h.vtable = vtable;
-				*entry = reinterpret_cast<void*>(&HookSetOutputVoices);
-				VirtualProtect(entry, sizeof(void*), old, &old);
+				if (!PatchVoiceSlot(vtable, 1, reinterpret_cast<void*>(&HookSetOutputVoices), "SetOutputVoices"))
+				{
+					h = VoiceVtableHook{};
+					return false;
+				}
 				logger::info("hooked IXAudio2Voice::SetOutputVoices (voice vtable {}, original {})", Ptr(vtable), Ptr(h.original));
-				return;
+				if (proxyClass)
+				{
+					h.destroyHooked = PatchVoiceSlot(vtable, slot::kDestroyVoice, reinterpret_cast<void*>(&HookDestroyVoice), "DestroyVoice");
+					if (h.destroyHooked) { logger::info("hooked IXAudio2Voice::DestroyVoice on the HRTF wrapper's voice vtable {} (original {})", Ptr(vtable), Ptr(h.destroyOriginal)); }
+				}
+				else if (WrapperMode())
+				{
+					logger::warn("voice vtable {} is not the HRTF wrapper's; voices of that class are not kept in the live set", Ptr(vtable));
+				}
+				return h.destroyHooked;
 			}
 			logger::warn("a seventh voice vtable {} was seen; its sends are not filtered", Ptr(vtable));
+			return false;
+		}
+
+		// After a successful Create*Voice. Without the HRTF wrapper this is exactly what 1.0.7 did: the source and submix
+		// classes get the SetOutputVoices hook, mastering voices are left alone.
+		void NoteNewVoice(HRESULT a_hr, IXAudio2Voice** a_out, bool a_mastering)
+		{
+			if (FAILED(a_hr) || !a_out) { return; }
+			const bool wrapper = WrapperMode();
+			if (a_mastering && !wrapper) { return; }
+			if (HookVoiceVtable(*a_out) && wrapper) { AddLiveVoice(*a_out); }
 		}
 
 		// ---- voice creation from other threads on a retired engine (1.0.5) ----
@@ -1258,10 +1400,11 @@ namespace audioswitch
 			VoiceSends tmp{};
 			SendDescriptor buf[kMaxSends];
 			UINT32 dropped = 0;
-			const VoiceSends* pass = FilterSends(a_sends, &tmp, buf, &dropped);
-			NoteDropped(dropped, "IXAudio2::CreateSourceVoice");
+			UINT32 stale = 0;
+			const VoiceSends* pass = FilterSends(a_sends, &tmp, buf, &dropped, &stale);
+			NoteDropped(dropped, stale, "IXAudio2::CreateSourceVoice");
 			const HRESULT hr = g_origCreateSource(a_this, a_out, a_format, a_flags, a_maxRatio, a_callback, pass, a_chain);
-			if (SUCCEEDED(hr) && a_out) { HookVoiceVtable(*a_out); }
+			NoteNewVoice(hr, a_out, false);
 			return hr;
 		}
 
@@ -1276,10 +1419,11 @@ namespace audioswitch
 			VoiceSends tmp{};
 			SendDescriptor buf[kMaxSends];
 			UINT32 dropped = 0;
-			const VoiceSends* pass = FilterSends(a_sends, &tmp, buf, &dropped);
-			NoteDropped(dropped, "IXAudio2::CreateSubmixVoice");
+			UINT32 stale = 0;
+			const VoiceSends* pass = FilterSends(a_sends, &tmp, buf, &dropped, &stale);
+			NoteDropped(dropped, stale, "IXAudio2::CreateSubmixVoice");
 			const HRESULT hr = g_origCreateSubmix(a_this, a_out, a_channels, a_rate, a_flags, a_stage, pass, a_chain);
-			if (SUCCEEDED(hr) && a_out) { HookVoiceVtable(*a_out); }
+			NoteNewVoice(hr, a_out, false);
 			return hr;
 		}
 
@@ -1524,7 +1668,9 @@ namespace audioswitch
 					if (a_out) { *a_out = nullptr; }
 					return kXAudio2InvalidCall;
 				}
-				return g_origMaster(a_this, a_out, a_channels, a_rate, a_flags, a_index, a_chain);
+				const HRESULT hr = g_origMaster(a_this, a_out, a_channels, a_rate, a_flags, a_index, a_chain);
+				NoteNewVoice(hr, a_out, true);
+				return hr;
 			}
 
 			const auto devices = ListXaDevices(a_this);
@@ -1578,6 +1724,7 @@ namespace audioswitch
 				return hr;
 			}
 
+			NoteNewVoice(hr, a_out, true);
 			const HRESULT cb = a_this->RegisterForCallbacks(&g_callback);
 			g_critical = false;
 			std::string name, id;
@@ -2351,6 +2498,7 @@ namespace audioswitch
 			std::uint32_t poolWas = 0;
 			const int mixersCleared = ClearOutputMixers(g_addr.voiceListA, g_addr.voiceListB, &poolWas);
 			g_dropLogged = false;
+			g_staleLogged = false;
 			g_swapStep = 4;
 			const int initResult = CallGameSlot(audio, kSlotInit, &seh);
 			g_inRebuild = false;
@@ -2965,6 +3113,97 @@ namespace audioswitch
 		}
 	}
 
+	namespace
+	{
+		// The IXAudio2 vtable is outside XAudio2_7.dll. Accepted only when it is the HRTF wrapper (see g_wrapperMode): a module
+		// named x3daudio1_7.dll that is not the system's own copy, exports X3DAudioCalculate, and holds all of IXAudio2's
+		// slots 0-15. Returns that module, or null with a_why saying which test failed.
+		HMODULE FindAcceptedWrapper(void** a_vtable, std::wstring& a_path, std::string& a_why)
+		{
+			HMODULE mod = nullptr;
+			if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(a_vtable), &mod) || !mod)
+			{
+				a_why = "it is not inside any loaded module";
+				return nullptr;
+			}
+			wchar_t path[1024]{};
+			const DWORD len = GetModuleFileNameW(mod, path, static_cast<DWORD>(std::size(path)));
+			if (!len || len >= std::size(path))
+			{
+				a_why = std::format("the path of its module {} could not be read", Ptr(mod));
+				return nullptr;
+			}
+			a_path.assign(path, len);
+			const std::string name = Narrow(a_path.c_str());
+			const auto cut = a_path.find_last_of(L"\\/");
+			const std::wstring dir = cut == std::wstring::npos ? std::wstring() : a_path.substr(0, cut);
+			const std::wstring base = cut == std::wstring::npos ? a_path : a_path.substr(cut + 1);
+			if (_wcsicmp(base.c_str(), L"x3daudio1_7.dll") != 0)
+			{
+				a_why = std::format("it is in {}, which is not a known wrapper", name);
+				return nullptr;
+			}
+			wchar_t sys[MAX_PATH]{};
+			const UINT sysLen = GetSystemDirectoryW(sys, MAX_PATH);
+			if (!sysLen || sysLen >= MAX_PATH || _wcsicmp(dir.c_str(), sys) == 0)
+			{
+				a_why = std::format("{} is in the system folder", name);
+				return nullptr;
+			}
+			if (!GetProcAddress(mod, "X3DAudioCalculate"))
+			{
+				a_why = std::format("{} does not export X3DAudioCalculate", name);
+				return nullptr;
+			}
+			for (std::size_t i = 0; i < slot::kEngineSlotCount; ++i)
+			{
+				const void* fn = ReadPtr(a_vtable, i * sizeof(void*));
+				MEMORY_BASIC_INFORMATION info{};
+				if (!fn || !VirtualQuery(fn, &info, sizeof(info)) || info.AllocationBase != static_cast<void*>(mod))
+				{
+					a_why = std::format("IXAudio2 slot {} ({}) is not inside {}", i, Ptr(fn), name);
+					return nullptr;
+				}
+			}
+			return mod;
+		}
+
+		// GetPerformanceData of the game's playing engine (under the HRTF wrapper: the real engine below the proxy, which
+		// counts the hidden tail submixes too). POD only (SEH).
+		bool ReadPerformanceData(IXAudio2* a_engine, PerformanceData* a_out)
+		{
+			__try
+			{
+				a_engine->GetPerformanceData(a_out);
+				return true;
+			}
+			__except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+		}
+
+		std::string WrapperJson()
+		{
+			std::string perf = "null";
+			// Not while a switch is tearing the engine down or building it (it holds g_pinLock); retired engines are never
+			// freed, so the pointer read before the lock stays valid either way.
+			std::unique_lock<std::recursive_mutex> pin(g_pinLock, std::try_to_lock);
+			if (!pin.owns_lock()) { perf = R"("switch in progress")"; }
+			else if (IXAudio2* engine = LiveEngine())
+			{
+				PerformanceData data{};
+				if (ReadPerformanceData(engine, &data))
+				{
+					perf = std::format(R"({{"engine":"{}","activeSourceVoices":{},"totalSourceVoices":{},"activeSubmixVoices":{},"glitches":{},"latencySamples":{}}})",
+						Ptr(engine), data.ActiveSourceVoiceCount, data.TotalSourceVoiceCount, data.ActiveSubmixVoiceCount, data.GlitchesSinceEngineStarted,
+						data.CurrentLatencyInSamples);
+				}
+				else { perf = R"("faulted")"; }
+			}
+			if (pin.owns_lock()) { pin.unlock(); }
+			return std::format(R"("hrtfWrapper":{{"active":{},"path":"{}","liveVoices":{},"liveVoicesAdded":{},"liveVoicesDestroyed":{},"staleSendsDropped":{}}},"enginePerformance":{})",
+				WrapperMode() ? "true" : "false", EscapeJson(g_wrapperPath), LiveVoiceCount(), g_liveVoicesAdded.load(), g_liveVoicesDestroyed.load(), g_staleSends.load(), perf);
+		}
+	}
+
 	void Install()
 	{
 		g_addr.threadLoop = REL::RelocationID(66482, 67746).address();
@@ -3017,9 +3256,24 @@ namespace audioswitch
 		MEMORY_BASIC_INFORMATION info{};
 		if (!VirtualQuery(vtable, &info, sizeof(info)) || info.AllocationBase != static_cast<void*>(module))
 		{
-			g_installResult = std::format("the IXAudio2 vtable {} is not inside XAudio2_7.dll; nothing hooked", Ptr(vtable));
-			logger::error("{}", g_installResult);
-			return;
+			// The one wrapper accepted (1.1.0): the HRTF mod's proxy. Every other module still refuses, as before.
+			std::wstring path;
+			std::string why;
+			HMODULE wrapper = FindAcceptedWrapper(vtable, path, why);
+			if (!wrapper)
+			{
+				g_installResult = std::format("the IXAudio2 vtable {} is not inside XAudio2_7.dll; nothing hooked ({})", Ptr(vtable), why);
+				logger::error("{}", g_installResult);
+				return;
+			}
+			HMODULE pinnedWrapper = nullptr;
+			GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, reinterpret_cast<LPCWSTR>(vtable), &pinnedWrapper);
+			g_wrapperModule = wrapper;
+			g_wrapperPath = Narrow(path.c_str());
+			g_wrapperMode = true;
+			logger::info("HRTF wrapper accepted: the IXAudio2 the game gets is the proxy in {} (exports X3DAudioCalculate, IXAudio2 slots 0-15 inside it; pinned) - "
+						 "hooking its vtable {}; the real XAudio2_7.dll at {} keeps the deadlock guard",
+				g_wrapperPath, Ptr(vtable), Ptr(module));
 		}
 
 		bool ok = true;
@@ -3035,7 +3289,9 @@ namespace audioswitch
 		}
 		g_hooked = ok && g_origMaster && g_origInitialize && g_origDeviceCount && g_origCreateSource && g_origCreateSubmix;
 		g_threadHooked = g_hooked && InstallThreadHook();
-		g_installResult = g_hooked ? std::format("hooked (XAudio2_7.dll at {}, vtable {})", Ptr(module), Ptr(vtable)) : std::string("one or more vtable slots could not be hooked");
+		if (!g_hooked) { g_installResult = "one or more vtable slots could not be hooked"; }
+		else if (WrapperMode()) { g_installResult = std::format("hooked (vtable {} in the HRTF wrapper x3daudio1_7.dll at {}; XAudio2_7.dll at {})", Ptr(vtable), Ptr(g_wrapperModule), Ptr(module)); }
+		else { g_installResult = std::format("hooked (XAudio2_7.dll at {}, vtable {})", Ptr(module), Ptr(vtable)); }
 		logger::info("install: {}; {}", g_installResult, g_threadHookResult);
 	}
 
@@ -3151,6 +3407,7 @@ namespace audioswitch
 
 	std::string StateJson()
 	{
+		const std::string wrapper = WrapperJson();  // takes g_pinLock, so before the leaf locks below
 		State snap;
 		{
 			std::scoped_lock l(g_stateLock);
@@ -3166,7 +3423,7 @@ namespace audioswitch
 			g_initializeCalls.load(), g_deviceCountCalls.load(), EscapeJson(g_voiceGuardResult), g_nullEngineSkips.load(), g_heldCount.load(), g_pinnedEngines.size(), g_retiredCount.load(), g_refusedCalls.load(), g_unserialisedCalls.load(), EscapeJson(g_createCallState), OtherModEngineText(), EscapeJson(g_leapGuardResult), g_leapCollisions.load(), EscapeJson(g_watcherResult), g_pending ? "true" : "false", g_busy ? "true" : "false",
 			g_swapPending.load() ? "true" : "false", g_requests, g_runs, EscapeJson(g_lastReason), Ptr(snap.audio), Ptr(snap.engine), Ptr(snap.master),
 			snap.master ? "true" : "false", EscapeJson(snap.deviceName), EscapeJson(snap.deviceId), snap.channels, snap.rate, g_passes.load(),
-			g_critical.load() ? "true" : "false", g_criticalCount.load(), snap.switches, snap.failures, EscapeJson(snap.lastResult)) + "," + RumbleJson() + "," + PadJson(8);
+			g_critical.load() ? "true" : "false", g_criticalCount.load(), snap.switches, snap.failures, EscapeJson(snap.lastResult)) + "," + wrapper + "," + RumbleJson() + "," + PadJson(8);
 	}
 
 	std::string PadStateJson(std::string_view a_mark)

@@ -45,6 +45,23 @@ namespace xa27
 		UINT32 SendCount;
 		SendDescriptor* pSends;
 	};
+
+	// XAUDIO2_PERFORMANCE_DATA (2.7). Only the leading fields up to ActiveSubmixVoiceCount are read; the tail is padded so
+	// a longer layout can never write past the buffer.
+	struct PerformanceData
+	{
+		UINT64 AudioCyclesSinceLastQuery;
+		UINT64 TotalCyclesSinceLastQuery;
+		UINT32 MinimumCyclesPerQuantum;
+		UINT32 MaximumCyclesPerQuantum;
+		UINT32 MemoryUsageInBytes;
+		UINT32 CurrentLatencyInSamples;
+		UINT32 GlitchesSinceEngineStarted;
+		UINT32 ActiveSourceVoiceCount;
+		UINT32 TotalSourceVoiceCount;
+		UINT32 ActiveSubmixVoiceCount;
+		UINT32 Tail[16];
+	};
 #pragma pack(pop)
 
 	struct IXAudio2EngineCallback
@@ -90,6 +107,9 @@ namespace xa27
 		virtual HRESULT STDMETHODCALLTYPE CreateMasteringVoice(IXAudio2Voice**, UINT32, UINT32, UINT32, UINT32, void*) = 0;  // 10
 		virtual HRESULT STDMETHODCALLTYPE StartEngine() = 0;                                                     // 11
 		virtual void STDMETHODCALLTYPE StopEngine() = 0;                                                         // 12
+		virtual HRESULT STDMETHODCALLTYPE CommitChanges(UINT32 a_operationSet) = 0;                              // 13
+		virtual void STDMETHODCALLTYPE GetPerformanceData(PerformanceData* a_data) = 0;                          // 14
+		virtual void STDMETHODCALLTYPE SetDebugConfiguration(const void* a_config, void* a_reserved) = 0;        // 15
 	};
 
 	namespace slot
@@ -103,6 +123,7 @@ namespace xa27
 		inline constexpr std::size_t kStartEngine = 11;
 		inline constexpr std::size_t kStopEngine = 12;
 		inline constexpr std::size_t kDestroyVoice = 18;
+		inline constexpr std::size_t kEngineSlotCount = 16;  // IUnknown 0-2, then GetDeviceCount 3 ... SetDebugConfiguration 15
 	}
 
 	using ReleaseFn = ULONG(STDMETHODCALLTYPE*)(IXAudio2*);
