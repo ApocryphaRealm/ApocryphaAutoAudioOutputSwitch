@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.1.0 - 2026-12-03 - untested
+## 1.1.0 - 2026-12-03 - working
 
 ### Added
 - **Works with Binaural 3D Surround Sound for Headphones - HRTF** (Nexus SSE 26916; Nexus report, 2026-12-02: the HRTF mod replaces the XAudio DLL and this mod could not find what it needs). That mod ships its own x3daudio1_7.dll, which hands the game a stand-in (proxy) audio engine and stand-in voices instead of XAudio2's own, so at load this mod logged that the engine was not inside XAudio2_7.dll and stayed off. It now recognises that one wrapper - a non-system x3daudio1_7.dll that exports X3DAudioCalculate and holds the whole engine interface - keeps it loaded, says so in one log line naming its path, and hooks its engine the same way. Any other unknown module is still refused, as before. Without the HRTF mod nothing changes. The output stays 2-channel binaural under HRTF, as that mod designs it.
