@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.1 - 2026-12-19 - untested
+
+### Fixed
+- The installer pre-selects the build for the player's game version. It always pre-selected the Skyrim SE / AE build, so a player on 1.7 who clicked through got a build that loads and does nothing (Nexus, 2026-11-29). The mod itself is the same as 1.1.0.
+
 ## 1.1.0 - 2026-12-03 - working
 
 ### Added
